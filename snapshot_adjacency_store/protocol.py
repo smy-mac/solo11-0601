@@ -83,6 +83,7 @@ REQUIRED = {
     'begin': {'write'}, 'add': {'edges'}, 'remove': {'edges'},
     'neighbors': {'node', 'direction'}, 'paths': {'node', 'direction', 'max_hops'},
     'commit': set(), 'abort': set(), 'collect': set(), 'status': set(),
+    'handoff': set(), 'handoff_fetch': {'id'}, 'handoff_commit': {'id'}, 'handoff_cancel': {'id'},
 }
 OPTIONAL = {'neighbors': {'labels'}, 'paths': {'labels', 'target'}}
 
@@ -131,6 +132,11 @@ def validate(data):
             bad('max_hops must be between 1 and 6')
         target = node(request['target']) if 'target' in request else None
         return op, (start, direction, labels, hops, target)
+    if op in ('handoff_fetch', 'handoff_commit', 'handoff_cancel'):
+        identifier = request['id']
+        if type(identifier) is not int or not 1 <= identifier <= 2**63 - 1:
+            bad('invalid handoff identifier')
+        return op, identifier
     return op, None
 
 
@@ -165,6 +171,13 @@ class Session:
             return self.store.status(deadline)
         if op == 'collect':
             return self.store.collect(deadline)
+        if op in ('handoff_fetch', 'handoff_commit', 'handoff_cancel'):
+            method = {
+                'handoff_fetch': self.store.handoff_fetch,
+                'handoff_commit': self.store.handoff_commit,
+                'handoff_cancel': self.store.handoff_cancel,
+            }[op]
+            return method(args, deadline)
         if op == 'begin' and self.view is None:
             self.view = self.store.begin(args, deadline)
             return {'version': self.view.version}
@@ -184,6 +197,12 @@ class Session:
                 if op == 'abort':
                     self.close()
                     return {}
+                if op == 'handoff':
+                    if not self.view.write or not self.view.edits:
+                        raise Fault('BAD_INPUT', 'handoff requires a non-empty write transaction')
+                    result = self.store.handoff_create(self.view, deadline)
+                    self.close()
+                    return result
                 if op == 'commit':
                     try:
                         return self.store.commit(self.view, deadline)
@@ -215,7 +234,7 @@ class Client:
 
     def exchange(self, data):
         try:
-            is_commit = validate(data)[0] == 'commit'
+            is_commit = validate(data)[0] in ('commit', 'handoff_commit')
         except Fault:
             is_commit = False
         try:

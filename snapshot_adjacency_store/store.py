@@ -27,14 +27,28 @@ EDGE_CHECK = """CHECK(typeof(src)='integer' AND src BETWEEN 0 AND 2147483647
  AND length(label)=length(CAST(label AS BLOB))
  AND label GLOB '[A-Za-z_]*' AND label NOT GLOB '*[^A-Za-z0-9_]*')"""
 ORDERS = {'forward': 'src,dst,label', 'reverse': 'dst,src,label'}
-SCHEMA = {
+SCHEMA_V1 = {
     'state': "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version>=0), identities INTEGER NOT NULL CHECK(identities>=0), intervals INTEGER NOT NULL CHECK(intervals>=0)) STRICT",
     'heads': f"CREATE TABLE heads(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,last INTEGER NOT NULL CHECK(last>0),live INTEGER NOT NULL CHECK(live IN (0,1)),PRIMARY KEY(src,label,dst),{EDGE_CHECK}) STRICT, WITHOUT ROWID",
 }
+for _table, _order in ORDERS.items():
+    SCHEMA_V1[_table] = f"""CREATE TABLE {_table}(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,
+    born INTEGER NOT NULL CHECK(born>0),end INTEGER CHECK(end>born),PRIMARY KEY({_order},born),{EDGE_CHECK}) STRICT, WITHOUT ROWID"""
+SCHEMA_V1['ended'] = 'CREATE INDEX ended ON forward(end,src,dst,label,born) WHERE end IS NOT NULL'
+SCHEMA = {
+    'state': "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version>=0), identities INTEGER NOT NULL CHECK(identities>=0), intervals INTEGER NOT NULL CHECK(intervals>=0), handoff_seq INTEGER NOT NULL CHECK(handoff_seq>=0)) STRICT",
+    'heads': SCHEMA_V1['heads'],
+    'handoffs': """CREATE TABLE handoffs(id INTEGER PRIMARY KEY,base INTEGER NOT NULL CHECK(base>=0),
+    state TEXT NOT NULL CHECK(state IN ('pending','committed','canceled')),
+    finished INTEGER CHECK(finished IS NULL OR finished>=base)) STRICT""",
+    'handoff_edges': f"""CREATE TABLE handoff_edges(handoff INTEGER NOT NULL,position INTEGER NOT NULL,
+    src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,desired INTEGER NOT NULL CHECK(desired IN (0,1)),
+    PRIMARY KEY(handoff,position),{EDGE_CHECK}) STRICT, WITHOUT ROWID""",
+    'handoff_pending': "CREATE UNIQUE INDEX handoff_pending ON handoffs(1) WHERE state='pending'",
+}
 for table, order in ORDERS.items():
-    SCHEMA[table] = f"""CREATE TABLE {table}(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,
-    born INTEGER NOT NULL CHECK(born>0),end INTEGER CHECK(end>born),PRIMARY KEY({order},born),{EDGE_CHECK}) STRICT, WITHOUT ROWID"""
-SCHEMA['ended'] = 'CREATE INDEX ended ON forward(end,src,dst,label,born) WHERE end IS NOT NULL'
+    SCHEMA[table] = SCHEMA_V1[table]
+SCHEMA['ended'] = SCHEMA_V1['ended']
 
 
 class Fault(Exception):
@@ -118,7 +132,7 @@ class Store:
             phase = 'SQLite recovery and graph validation'
             if not fresh:
                 with contextlib.closing(self.connect(readonly=True)) as inspection:
-                    self.validate(inspection)
+                    self.validate(inspection, migrate=False)
             self.anchor = self.connect(create=fresh)
             if fresh:
                 self.anchor.execute(f'PRAGMA page_size={PAGE}')
@@ -126,10 +140,16 @@ class Store:
                 self.anchor.execute('BEGIN IMMEDIATE')
                 for sql in SCHEMA.values():
                     self.anchor.execute(sql)
-                self.anchor.execute('PRAGMA user_version=1')
-                self.anchor.execute('INSERT INTO state VALUES(1,0,0,0)')
+                self.anchor.execute('PRAGMA user_version=2')
+                self.anchor.execute('INSERT INTO state VALUES(1,0,0,0,0)')
                 self.anchor.commit()
                 self.validate(self.anchor)
+            elif self.anchor.execute('PRAGMA user_version').fetchone()[0] == 1:
+                self.migrate(self.anchor)
+                self.validate(self.anchor)
+            else:
+                self.validate(self.anchor)
+            self.reconcile_handoffs(self.anchor)
             phase = 'startup WAL checkpoint'
             self.checkpoint(self.anchor)
         except BaseException as exc:
@@ -183,7 +203,52 @@ class Store:
         if db.execute(sql).fetchone() != ('wal',) or db.execute('PRAGMA synchronous').fetchone() != (2,):
             raise ValueError('WAL/FULL required')
 
-    def validate(self, db):
+    def migrate(self, db):
+        """Upgrade a version 1 graph to version 2 in one durable transaction."""
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if db.execute('PRAGMA user_version').fetchone() != (1,):
+                raise ValueError('unexpected graph format for migration')
+            db.execute('ALTER TABLE state RENAME TO state_v1')
+            db.execute(SCHEMA['state'])
+            db.execute('INSERT INTO state SELECT id,version,identities,intervals,0 FROM state_v1')
+            db.execute('DROP TABLE state_v1')
+            db.execute(SCHEMA['handoffs'])
+            db.execute(SCHEMA['handoff_edges'])
+            db.execute(SCHEMA['handoff_pending'])
+            db.execute('PRAGMA user_version=2')
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        self.check_sizes()
+
+    def reconcile_handoffs(self, db):
+        """Resolve a handoff whose durable publish outlived its state marker."""
+        pending = db.execute("SELECT id,base FROM handoffs WHERE state='pending'").fetchone()
+        if pending is None:
+            return
+        handoff_id, base = pending
+        rows = db.execute('SELECT src,label,dst,desired FROM handoff_edges WHERE handoff=? ORDER BY position',
+                          (handoff_id,)).fetchall()
+        published = True
+        for src, label, dst, desired in rows:
+            head = db.execute('SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?',
+                              (src, label, dst)).fetchone()
+            if head is None or head[0] <= base or head[1] != desired:
+                published = False
+                break
+        if published:
+            version = db.execute('SELECT version FROM state').fetchone()[0]
+            db.execute('BEGIN IMMEDIATE')
+            cursor = db.execute("UPDATE handoffs SET state='committed',finished=? WHERE id=? AND state='pending'",
+                                (version, handoff_id))
+            if cursor.rowcount != 1:
+                raise ValueError('handoff reconciliation update failed')
+            self.persist(db, time.monotonic() + 60, 'after_handoff_reconcile')
+            self.hook('after_handoff_reconcile')
+
+    def validate(self, db, *, migrate=True):
         self.enable_wal(db)
         if db.execute('PRAGMA page_size').fetchone() != (PAGE,):
             raise ValueError('page size mismatch')
@@ -191,7 +256,13 @@ class Store:
         if integrity != ('ok',):
             raise ValueError(f'SQLite integrity check: {integrity}')
         schema = dict(db.execute('SELECT name,sql FROM sqlite_schema'))
-        if schema != SCHEMA or db.execute('PRAGMA user_version').fetchone() != (1,):
+        format_version = db.execute('PRAGMA user_version').fetchone()[0]
+        if not migrate and format_version == 1:
+            if schema != SCHEMA_V1:
+                raise ValueError('graph format mismatch')
+        elif format_version == 2 and schema == SCHEMA:
+            pass
+        else:
             raise ValueError('graph format mismatch')
         row = db.execute('SELECT version,identities,intervals FROM state WHERE id=1').fetchone()
         if row is None:
@@ -218,6 +289,22 @@ class Store:
                 PARTITION BY src,dst,label ORDER BY born) AS next FROM forward)
                 WHERE next IS NOT NULL AND (end IS NULL OR end>next) LIMIT 1''').fetchone()):
             raise ValueError('invalid version or overlapping intervals')
+        if format_version == 2:
+            if db.execute("SELECT count(*) FROM handoffs WHERE state='pending'").fetchone()[0] > 1:
+                raise ValueError('multiple pending handoffs')
+            if db.execute('''SELECT 1 FROM handoff_edges he WHERE NOT EXISTS (
+                SELECT 1 FROM handoffs h WHERE h.id=he.handoff) LIMIT 1''').fetchone():
+                raise ValueError('orphan handoff edits')
+            if db.execute('''SELECT 1 FROM handoff_edges GROUP BY handoff
+                HAVING count(*)>64 OR min(position)<>0 OR max(position)<>count(*)-1
+                OR count(DISTINCT position)<>count(*) LIMIT 1''').fetchone():
+                raise ValueError('invalid handoff edit ordering')
+            if db.execute('''SELECT 1 FROM handoffs WHERE base>? OR finished<base OR
+                (state='pending') <> (finished IS NULL) LIMIT 1''', (version,)).fetchone():
+                raise ValueError('invalid handoff record')
+            if (db.execute('SELECT handoff_seq FROM state').fetchone()[0]
+                    < db.execute('SELECT coalesce(max(id),0) FROM handoffs').fetchone()[0]):
+                raise ValueError('handoff sequence mismatch')
 
     def checkpoint(self, db):
         result = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
@@ -255,7 +342,7 @@ class Store:
                 if db is not None:
                     db.close()  # Roll back uncommitted work before unlocking.
 
-    def persist(self, db, deadline):
+    def persist(self, db, deadline, phase='after_commit'):
         remaining(deadline)
         try:
             db.commit()
@@ -263,7 +350,7 @@ class Store:
             # Conservative at the COMMIT boundary, including failures after sync.
             self.blocked = 'commit outcome uncertain; restart required'
             raise Fault('COMMIT_UNKNOWN', self.blocked) from exc
-        self.hook('after_commit')
+        self.hook(phase)
 
     def begin(self, write, deadline):
         with self.access(deadline) as db:
@@ -303,39 +390,127 @@ class Store:
                 view.busy = False
                 self.prune(time.monotonic())
 
+    def publish_edits(self, db, base, edits, deadline, *, forward_hook='commit_forward',
+                      commit_hook='after_commit'):
+        """Apply one non-empty edit batch inside an already open write transaction."""
+        version, identities, intervals = db.execute('SELECT version,identities,intervals FROM state').fetchone()
+        changes = []
+        for edge, desired in edits:
+            head = db.execute('SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?', edge).fetchone()
+            if head and head[0] > base:
+                raise Fault('WRITE_CONFLICT', 'edge written since transaction began')
+            live = bool(head and head[1])
+            identities += int(head is None)
+            intervals += int(desired and not live)
+            changes.append((edge, live, desired))
+        if identities > IDENTITIES or intervals > INTERVALS or version == 2**63 - 1:
+            raise Fault('LIMIT', 'graph capacity exhausted')
+        version += 1
+        for table in ORDERS:
+            for edge, live, desired in changes:
+                if desired and not live:
+                    db.execute(f'INSERT INTO {table}(src,label,dst,born) VALUES(?,?,?,?)', (*edge, version))
+                elif live and not desired:
+                    cursor = db.execute(f'UPDATE {table} SET end=? WHERE src=? AND label=? AND dst=? AND end IS NULL', (version, *edge))
+                    if cursor.rowcount != 1:
+                        raise Fault('STORAGE', 'missing live interval')
+            if table == 'forward':
+                self.hook(forward_hook)
+        db.executemany('INSERT INTO heads VALUES(?,?,?,?,?) ON CONFLICT(src,label,dst) DO UPDATE SET last=excluded.last,live=excluded.live',
+                       ((*edge, version, desired) for edge, _, desired in changes))
+        db.execute('UPDATE state SET version=?,identities=?,intervals=?', (version, identities, intervals))
+        self.persist(db, deadline, commit_hook)
+        return {'version': version, 'changed': True}
+
     def commit(self, view, deadline):
         if not view.edits:
             return {'version': view.version, 'changed': False}
         with self.access(deadline, write=True) as db:
             db.execute('BEGIN IMMEDIATE')
-            version, identities, intervals = db.execute('SELECT version,identities,intervals FROM state').fetchone()
-            changes = []
-            for edge, desired in view.edits.items():
-                head = db.execute('SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?', edge).fetchone()
-                if head and head[0] > view.version:
-                    raise Fault('WRITE_CONFLICT', 'edge written since transaction began')
-                live = bool(head and head[1])
-                identities += int(head is None)
-                intervals += int(desired and not live)
-                changes.append((edge, live, desired))
-            if identities > IDENTITIES or intervals > INTERVALS or version == 2**63 - 1:
-                raise Fault('LIMIT', 'graph capacity exhausted')
-            version += 1
-            for table in ORDERS:
-                for edge, live, desired in changes:
-                    if desired and not live:
-                        db.execute(f'INSERT INTO {table}(src,label,dst,born) VALUES(?,?,?,?)', (*edge, version))
-                    elif live and not desired:
-                        cursor = db.execute(f'UPDATE {table} SET end=? WHERE src=? AND label=? AND dst=? AND end IS NULL', (version, *edge))
-                        if cursor.rowcount != 1:
-                            raise Fault('STORAGE', 'missing live interval')
-                if table == 'forward':
-                    self.hook('commit_forward')
-            db.executemany('INSERT INTO heads VALUES(?,?,?,?,?) ON CONFLICT(src,label,dst) DO UPDATE SET last=excluded.last,live=excluded.live',
-                           ((*edge, version, desired) for edge, _, desired in changes))
-            db.execute('UPDATE state SET version=?,identities=?,intervals=?', (version, identities, intervals))
+            pending = db.execute("SELECT id FROM handoffs WHERE state='pending'").fetchone()
+            if pending:
+                marks = ','.join('(?,?,?)' for _ in view.edits)
+                params = [value for edge in view.edits for value in edge]
+                overlap = db.execute(
+                    f'SELECT 1 FROM handoff_edges WHERE handoff=? AND (src,label,dst) IN ({marks}) LIMIT 1',
+                    (pending[0], *params)).fetchone()
+                if overlap:
+                    raise Fault('WRITE_CONFLICT', 'batch overlaps the pending handoff')
+            return self.publish_edits(db, view.version, sorted(view.edits.items()), deadline)
+
+    def handoff_create(self, view, deadline):
+        if not view.edits:
+            raise Fault('BAD_INPUT', 'handoff requires a non-empty write transaction')
+        with self.access(deadline, write=True) as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM handoffs WHERE state='pending'").fetchone():
+                raise Fault('LIMIT', 'a pending handoff already exists')
+            try:
+                seq = db.execute('SELECT handoff_seq FROM state').fetchone()[0] + 1
+                edits = sorted(view.edits.items())
+                db.execute('INSERT INTO handoffs(id,base,state,finished) VALUES(?,?,?,?)',
+                           (seq, view.version, 'pending', None))
+                db.executemany('INSERT INTO handoff_edges(handoff,position,src,label,dst,desired) VALUES(?,?,?,?,?,?)',
+                               ((seq, position, *edge, int(desired))
+                                for position, (edge, desired) in enumerate(edits)))
+                db.execute('UPDATE state SET handoff_seq=?', (seq,))
+                self.persist(db, deadline)
+            except sqlite3.IntegrityError as exc:
+                raise Fault('LIMIT', 'handoff slot or storage budget exhausted') from exc
+            return {'id': seq, 'version': view.version,
+                    'edits': [dict(src=edge[0], label=edge[1], dst=edge[2],
+                                   op='add' if desired else 'remove')
+                              for edge, desired in edits]}
+
+    def handoff_fetch(self, handoff_id, deadline):
+        with self.access(deadline) as db:
+            row = db.execute('SELECT id,base,state FROM handoffs WHERE id=?', (handoff_id,)).fetchone()
+            if row is None or row[2] != 'pending':
+                raise Fault('NOT_FOUND', 'unknown or finished handoff identifier')
+            edges = db.execute('SELECT src,label,dst,desired FROM handoff_edges WHERE handoff=? ORDER BY position',
+                               (handoff_id,)).fetchall()
+            return {'id': row[0], 'version': row[1], 'state': row[2],
+                    'edits': [dict(src=src, label=label, dst=dst, op='add' if desired else 'remove')
+                              for src, label, dst, desired in edges]}
+
+    def handoff_commit(self, handoff_id, deadline):
+        with self.access(deadline, write=True) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT base,state FROM handoffs WHERE id=?', (handoff_id,)).fetchone()
+            if row is None or row[1] != 'pending':
+                raise Fault('NOT_FOUND', 'unknown or finished handoff identifier')
+            base, _ = row
+            rows = db.execute('SELECT src,label,dst,desired FROM handoff_edges WHERE handoff=? ORDER BY position',
+                              (handoff_id,)).fetchall()
+            edits = [((src, label, dst), bool(desired)) for src, label, dst, desired in rows]
+            result = self.publish_edits(db, base, edits, deadline,
+                                        forward_hook='handoff_forward', commit_hook='handoff_committed')
+            cursor = db.execute("UPDATE handoffs SET state='committed',finished=? WHERE id=? AND state='pending'",
+                                (result['version'], handoff_id))
+            if cursor.rowcount != 1:
+                raise Fault('STORAGE', 'handoff state update failed')
+            try:
+                self.persist(db, deadline, 'after_handoff_finish')
+            except Fault:
+                # The graph publish is durable; only restart reconciliation can finish the marker.
+                self.blocked = 'handoff marker uncertain; restart required'
+                raise
+            result['id'] = handoff_id
+            return result
+
+    def handoff_cancel(self, handoff_id, deadline):
+        with self.access(deadline, write=True) as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT base,state FROM handoffs WHERE id=?', (handoff_id,)).fetchone()
+            if row is None or row[1] != 'pending':
+                raise Fault('NOT_FOUND', 'unknown or finished handoff identifier')
+            base, _ = row
+            cursor = db.execute("UPDATE handoffs SET state='canceled',finished=? WHERE id=? AND state='pending'",
+                                (base, handoff_id))
+            if cursor.rowcount != 1:
+                raise Fault('STORAGE', 'handoff state update failed')
             self.persist(db, deadline)
-            return {'version': version, 'changed': True}
+            return {}
 
     def collect(self, deadline):
         with self.access(deadline, write=True) as db:
@@ -360,12 +535,14 @@ class Store:
     def status(self, deadline):
         with self.access(deadline) as db:
             version, identities, intervals = db.execute('SELECT version,identities,intervals FROM state').fetchone()
+            pending = db.execute("SELECT count(*) FROM handoffs WHERE state='pending'").fetchone()[0]
             with self.guard:
                 self.prune(time.monotonic())
                 active = len(self.views)
             main, wal, shm = self.sizes()
             return dict(version=version, active_views=active, identities=identities, intervals=intervals,
-                        database_bytes=main, wal_bytes=wal, shm_bytes=shm, write_blocked=self.blocked)
+                        handoffs_pending=pending, database_bytes=main, wal_bytes=wal, shm_bytes=shm,
+                        write_blocked=self.blocked)
 
     def query(self, view, args, deadline):
         start, direction, labels, hops, target = args
