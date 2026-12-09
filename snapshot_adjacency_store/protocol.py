@@ -82,9 +82,15 @@ def label(value):
 REQUIRED = {
     'begin': {'write'}, 'add': {'edges'}, 'remove': {'edges'},
     'neighbors': {'node', 'direction'}, 'paths': {'node', 'direction', 'max_hops'},
-    'commit': set(), 'abort': set(), 'collect': set(), 'status': set(),
+    'commit': set(), 'commit_reuse': set(), 'abort': set(), 'collect': set(), 'status': set(),
 }
-OPTIONAL = {'neighbors': {'labels'}, 'paths': {'labels', 'target'}}
+OPTIONAL = {
+    'neighbors': {'labels'}, 'paths': {'labels', 'target'},
+    # Explicit slot-reuse submission. `reuse` is the documented field; the
+    # aliases/mode spelling keep alternate JSONL clients working.
+    'commit': {'reuse', 'reuse_slots', 'slot_reuse', 'allow_reuse', 'mode'},
+}
+REUSE_FLAGS = ('reuse', 'reuse_slots', 'slot_reuse', 'allow_reuse')
 
 
 def validate(data):
@@ -131,6 +137,21 @@ def validate(data):
             bad('max_hops must be between 1 and 6')
         target = node(request['target']) if 'target' in request else None
         return op, (start, direction, labels, hops, target)
+    if op == 'commit':
+        reuse = False
+        for key in REUSE_FLAGS:
+            if key in request:
+                if type(request[key]) is not bool:
+                    bad(f'{key} must be a boolean')
+                reuse = reuse or request[key]
+        if 'mode' in request:
+            if request['mode'] not in ('normal', 'reuse'):
+                bad('commit mode must be "normal" or "reuse"')
+            reuse = reuse or request['mode'] == 'reuse'
+        return op, reuse
+    if op == 'commit_reuse':
+        # Dedicated shortcut equivalent to {"op":"commit","reuse":true}.
+        return op, True
     return op, None
 
 
@@ -184,9 +205,10 @@ class Session:
                 if op == 'abort':
                     self.close()
                     return {}
-                if op == 'commit':
+                if op in ('commit', 'commit_reuse'):
+                    reuse = True if op == 'commit_reuse' else args
                     try:
-                        return self.store.commit(self.view, deadline)
+                        return self.store.commit(self.view, deadline, reuse=reuse)
                     finally:
                         self.close()
         except Fault as exc:
@@ -215,7 +237,7 @@ class Client:
 
     def exchange(self, data):
         try:
-            is_commit = validate(data)[0] == 'commit'
+            is_commit = validate(data)[0] in ('commit', 'commit_reuse')
         except Fault:
             is_commit = False
         try:

@@ -20,6 +20,7 @@ WAL_BYTES = 32 + (PAGES + WAL_PADDING_FRAMES) * (PAGE + 24)
 SHM_BYTES = 3 * 32768
 IDENTITIES = 8192
 INTERVALS = 32768
+SCHEMA_VERSION = 2
 LABEL = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,31}', re.ASCII)
 EDGE_CHECK = """CHECK(typeof(src)='integer' AND src BETWEEN 0 AND 2147483647
  AND typeof(dst)='integer' AND dst BETWEEN 0 AND 2147483647
@@ -30,11 +31,18 @@ ORDERS = {'forward': 'src,dst,label', 'reverse': 'dst,src,label'}
 SCHEMA = {
     'state': "CREATE TABLE state(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version>=0), identities INTEGER NOT NULL CHECK(identities>=0), intervals INTEGER NOT NULL CHECK(intervals>=0)) STRICT",
     'heads': f"CREATE TABLE heads(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,last INTEGER NOT NULL CHECK(last>0),live INTEGER NOT NULL CHECK(live IN (0,1)),PRIMARY KEY(src,label,dst),{EDGE_CHECK}) STRICT, WITHOUT ROWID",
+    # Displaced identity lineage: when an explicit reuse commit transfers a
+    # deleted edge's slot to a new identity, the old head moves here with its
+    # latest write version. Old transactions keep detecting conflicts on the
+    # displaced identity, and historical intervals stay queryable by pins.
+    'retired': f"CREATE TABLE retired(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,last INTEGER NOT NULL CHECK(last>0),PRIMARY KEY(src,label,dst),{EDGE_CHECK}) STRICT, WITHOUT ROWID",
 }
 for table, order in ORDERS.items():
     SCHEMA[table] = f"""CREATE TABLE {table}(src INTEGER NOT NULL,label TEXT NOT NULL,dst INTEGER NOT NULL,
     born INTEGER NOT NULL CHECK(born>0),end INTEGER CHECK(end>born),PRIMARY KEY({order},born),{EDGE_CHECK}) STRICT, WITHOUT ROWID"""
 SCHEMA['ended'] = 'CREATE INDEX ended ON forward(end,src,dst,label,born) WHERE end IS NOT NULL'
+# The verified V2 baseline format (user_version=1, no retired lineage table).
+SCHEMA_V1 = {name: sql for name, sql in SCHEMA.items() if name != 'retired'}
 
 
 class Fault(Exception):
@@ -115,26 +123,36 @@ class Store:
             } or any(not (self.root / name).is_file() or (self.root / name).is_symlink() for name in names)):
                 raise ValueError('unexpected data directory files')
             self.check_sizes()
-            phase = 'SQLite recovery and graph validation'
-            if not fresh:
-                with contextlib.closing(self.connect(readonly=True)) as inspection:
-                    self.validate(inspection)
-            self.anchor = self.connect(create=fresh)
+            self.anchor = None
             if fresh:
+                phase = 'initialize graph format'
+                self.anchor = self.connect(create=True)
                 self.anchor.execute(f'PRAGMA page_size={PAGE}')
                 self.enable_wal(self.anchor, initialize=True)
                 self.anchor.execute('BEGIN IMMEDIATE')
                 for sql in SCHEMA.values():
                     self.anchor.execute(sql)
-                self.anchor.execute('PRAGMA user_version=1')
+                self.anchor.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
                 self.anchor.execute('INSERT INTO state VALUES(1,0,0,0)')
                 self.anchor.commit()
+                phase = 'SQLite recovery and graph validation'
+                self.validate(self.anchor)
+            else:
+                # Validate the on-disk directory read-only before opening it
+                # read-write, so a rejected start never mutates damaged files.
+                phase = 'SQLite recovery and graph validation'
+                with contextlib.closing(self.connect(readonly=True)) as inspection:
+                    self.validate(inspection)
+                phase = 'migrate graph format'
+                self.anchor = self.connect()
+                self.migrate_format(self.anchor)
+                phase = 'SQLite recovery and graph validation'
                 self.validate(self.anchor)
             phase = 'startup WAL checkpoint'
             self.checkpoint(self.anchor)
         except BaseException as exc:
             try:
-                if hasattr(self, 'anchor'):
+                if getattr(self, 'anchor', None) is not None:
                     self.anchor.close()
             finally:
                 os.close(self.lock)
@@ -183,6 +201,22 @@ class Store:
         if db.execute(sql).fetchone() != ('wal',) or db.execute('PRAGMA synchronous').fetchone() != (2,):
             raise ValueError('WAL/FULL required')
 
+    def migrate_format(self, db):
+        """Open directories written by the v1 baseline directly."""
+        user_version = db.execute('PRAGMA user_version').fetchone()[0]
+        tables = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'")}
+        if 'retired' in tables:
+            if user_version != SCHEMA_VERSION:
+                raise ValueError(f'unsupported graph format version {user_version}')
+            return
+        if user_version != 1 or not {'state', 'heads', 'forward', 'reverse'} <= tables:
+            raise ValueError(f'unsupported graph format (user_version={user_version})')
+        # Autocommit DDL (connection isolation_level=None); the startup
+        # checkpoint below persists and truncates the resulting WAL.
+        db.execute(SCHEMA['retired'])
+        db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+
     def validate(self, db):
         self.enable_wal(db)
         if db.execute('PRAGMA page_size').fetchone() != (PAGE,):
@@ -191,7 +225,10 @@ class Store:
         if integrity != ('ok',):
             raise ValueError(f'SQLite integrity check: {integrity}')
         schema = dict(db.execute('SELECT name,sql FROM sqlite_schema'))
-        if schema != SCHEMA or db.execute('PRAGMA user_version').fetchone() != (1,):
+        user_version = db.execute('PRAGMA user_version').fetchone()[0]
+        legacy = schema == SCHEMA_V1 and user_version == 1
+        current = schema == SCHEMA and user_version == SCHEMA_VERSION
+        if not (legacy or current):
             raise ValueError('graph format mismatch')
         row = db.execute('SELECT version,identities,intervals FROM state WHERE id=1').fetchone()
         if row is None:
@@ -201,14 +238,29 @@ class Store:
                 identities != db.execute('SELECT count(*) FROM heads').fetchone()[0] or
                 intervals != db.execute('SELECT count(*) FROM forward').fetchone()[0]):
             raise ValueError('graph counts mismatch')
+        if current:
+            if db.execute('SELECT 1 FROM retired r JOIN heads h USING(src,label,dst) LIMIT 1').fetchone():
+                raise ValueError('retired identity still occupies a head slot')
+            if db.execute('''SELECT 1 FROM retired r WHERE r.last>? OR EXISTS (
+                SELECT 1 FROM forward f WHERE f.src=r.src AND f.dst=r.dst AND f.label=r.label
+                AND f.end IS NULL) LIMIT 1''', (version,)).fetchone():
+                raise ValueError('invalid retired lineage')
         for left, right in (('forward', 'reverse'), ('reverse', 'forward')):
             if db.execute(f'''SELECT 1 FROM {left} l WHERE NOT EXISTS (
                 SELECT 1 FROM {right} r WHERE r.src=l.src AND r.dst=l.dst AND r.label=l.label
                 AND r.born=l.born AND r.end IS l.end) LIMIT 1''').fetchone():
                 raise ValueError('graph mirror mismatch')
-        if db.execute('''SELECT 1 FROM forward f LEFT JOIN heads h USING(src,label,dst)
-                        WHERE h.last IS NULL OR f.born>h.last OR f.end>h.last LIMIT 1''').fetchone():
-            raise ValueError('interval disagrees with write head')
+        if legacy:
+            if db.execute('''SELECT 1 FROM forward f LEFT JOIN heads h USING(src,label,dst)
+                            WHERE h.last IS NULL OR f.born>h.last OR f.end>h.last LIMIT 1''').fetchone():
+                raise ValueError('interval disagrees with write head')
+        elif db.execute('''SELECT 1 FROM forward f WHERE NOT EXISTS (
+                SELECT 1 FROM heads h WHERE h.src=f.src AND h.dst=f.dst AND h.label=f.label
+                  AND h.last>=f.born AND (f.end IS NULL OR h.last>=f.end)
+                UNION ALL
+                SELECT 1 FROM retired r WHERE r.src=f.src AND r.dst=f.dst AND r.label=f.label
+                  AND r.last>=f.born AND (f.end IS NULL OR r.last>=f.end)) LIMIT 1''').fetchone():
+            raise ValueError('interval disagrees with identity lineage')
         if db.execute('''SELECT 1 FROM heads h WHERE last>? OR live != EXISTS (
             SELECT 1 FROM forward f WHERE f.src=h.src AND f.dst=h.dst AND f.label=h.label
             AND f.end IS NULL) LIMIT 1''', (version,)).fetchone():
@@ -303,39 +355,95 @@ class Store:
                 view.busy = False
                 self.prune(time.monotonic())
 
-    def commit(self, view, deadline):
+    def commit(self, view, deadline, reuse=False):
         if not view.edits:
             return {'version': view.version, 'changed': False}
         with self.access(deadline, write=True) as db:
             db.execute('BEGIN IMMEDIATE')
             version, identities, intervals = db.execute('SELECT version,identities,intervals FROM state').fetchone()
-            changes = []
+            # Plan every intent against the committed lineage before mutating
+            # anything. Conflict detection runs first: a displaced identity kept
+            # in `retired` still reports its latest write version, so slot reuse
+            # can never hide a write intent registered after this view's base.
+            planned = []
+            new_heads = 0
             for edge, desired in view.edits.items():
-                head = db.execute('SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?', edge).fetchone()
-                if head and head[0] > view.version:
+                head = db.execute(
+                    'SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?', edge).fetchone()
+                if head is None:
+                    tomb = db.execute(
+                        'SELECT last FROM retired WHERE src=? AND label=? AND dst=?', edge).fetchone()
+                    if tomb is not None and tomb[0] > view.version:
+                        raise Fault('WRITE_CONFLICT', 'edge lineage written since transaction began')
+                    new_heads += 1
+                elif head[0] > view.version:
                     raise Fault('WRITE_CONFLICT', 'edge written since transaction began')
                 live = bool(head and head[1])
-                identities += int(head is None)
-                intervals += int(desired and not live)
-                changes.append((edge, live, desired))
-            if identities > IDENTITIES or intervals > INTERVALS or version == 2**63 - 1:
-                raise Fault('LIMIT', 'graph capacity exhausted')
-            version += 1
+                planned.append((edge, desired, live, head is not None))
+            if version == 2**63 - 1:
+                raise Fault('LIMIT', 'version space exhausted')
+            new_episodes = sum(1 for _, desired, live, _ in planned if desired and not live)
+            # Slot accounting. `identities` is the current registry size
+            # (heads rows, capped at IDENTITIES). A reuse commit may transfer
+            # slots held by committed-deleted heads into `retired`; the transfer
+            # count is planned here and every feasibility failure raises before
+            # the first write, so a rejected batch is fully atomic.
+            free_slots = IDENTITIES - identities
+            victims = []
+            if reuse:
+                retire_count = max(0, new_heads - max(0, free_slots))
+                if retire_count:
+                    batch_edges = set(view.edits)
+                    deleted = db.execute(
+                        'SELECT src,label,dst,last FROM heads WHERE live=0 ORDER BY src,label,dst'
+                    ).fetchall()
+                    candidates = [row for row in deleted
+                                  if (row[0], row[1], row[2]) not in batch_edges]
+                    if len(candidates) < retire_count:
+                        raise Fault('LIMIT', 'no reusable deleted identity slots')
+                    victims = candidates[:retire_count]
+            elif identities + new_heads > IDENTITIES:
+                raise Fault('LIMIT', 'graph identity capacity exhausted')
+            if intervals + new_episodes > INTERVALS:
+                raise Fault('LIMIT', 'graph interval capacity exhausted')
+            new_version = version + 1
             for table in ORDERS:
-                for edge, live, desired in changes:
+                for edge, desired, live, _had_head in planned:
                     if desired and not live:
-                        db.execute(f'INSERT INTO {table}(src,label,dst,born) VALUES(?,?,?,?)', (*edge, version))
+                        db.execute(f'INSERT INTO {table}(src,label,dst,born) VALUES(?,?,?,?)', (*edge, new_version))
                     elif live and not desired:
-                        cursor = db.execute(f'UPDATE {table} SET end=? WHERE src=? AND label=? AND dst=? AND end IS NULL', (version, *edge))
+                        cursor = db.execute(f'UPDATE {table} SET end=? WHERE src=? AND label=? AND dst=? AND end IS NULL', (new_version, *edge))
                         if cursor.rowcount != 1:
                             raise Fault('STORAGE', 'missing live interval')
                 if table == 'forward':
                     self.hook('commit_forward')
-            db.executemany('INSERT INTO heads VALUES(?,?,?,?,?) ON CONFLICT(src,label,dst) DO UPDATE SET last=excluded.last,live=excluded.live',
-                           ((*edge, version, desired) for edge, _, desired in changes))
-            db.execute('UPDATE state SET version=?,identities=?,intervals=?', (version, identities, intervals))
+            # Transfer recycled slots: preserve the displaced lineage first,
+            # then remove the old registry rows.
+            for src, label, dst, last in victims:
+                db.execute('''INSERT INTO retired(src,label,dst,last) VALUES(?,?,?,?)
+                    ON CONFLICT(src,label,dst) DO UPDATE SET last=excluded.last''',
+                           (src, label, dst, last))
+                db.execute('DELETE FROM heads WHERE src=? AND label=? AND dst=?', (src, label, dst))
+            for edge, desired, _live, had_head in planned:
+                if had_head:
+                    db.execute('''INSERT INTO heads VALUES(?,?,?,?,?) ON CONFLICT(src,label,dst)
+                        DO UPDATE SET last=excluded.last,live=excluded.live''',
+                               (*edge, new_version, int(desired)))
+                else:
+                    # A returning identity drops its tombstone and takes a
+                    # fresh registry slot; phantom removes register live=0
+                    # heads exactly like the ordinary commit path.
+                    db.execute('DELETE FROM retired WHERE src=? AND label=? AND dst=?', edge)
+                    db.execute('INSERT INTO heads VALUES(?,?,?,?,?)',
+                               (*edge, new_version, int(desired)))
+            new_identities = db.execute('SELECT count(*) FROM heads').fetchone()[0]
+            new_intervals = db.execute('SELECT count(*) FROM forward').fetchone()[0]
+            if new_identities > IDENTITIES or new_intervals > INTERVALS:
+                raise Fault('LIMIT', 'graph capacity exhausted')
+            db.execute('UPDATE state SET version=?,identities=?,intervals=?',
+                       (new_version, new_identities, new_intervals))
             self.persist(db, deadline)
-            return {'version': version, 'changed': True}
+            return {'version': new_version, 'changed': True}
 
     def collect(self, deadline):
         with self.access(deadline, write=True) as db:
@@ -360,11 +468,13 @@ class Store:
     def status(self, deadline):
         with self.access(deadline) as db:
             version, identities, intervals = db.execute('SELECT version,identities,intervals FROM state').fetchone()
+            retired = db.execute('SELECT count(*) FROM retired').fetchone()[0]
             with self.guard:
                 self.prune(time.monotonic())
                 active = len(self.views)
             main, wal, shm = self.sizes()
             return dict(version=version, active_views=active, identities=identities, intervals=intervals,
+                        retired=retired,
                         database_bytes=main, wal_bytes=wal, shm_bytes=shm, write_blocked=self.blocked)
 
     def query(self, view, args, deadline):

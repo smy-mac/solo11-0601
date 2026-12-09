@@ -65,12 +65,16 @@ UTF-8，每行一个对象。成功回复形如 `{"ok":true,"result":...}`，失
 | `add` / `remove` | `edges` 三元组数组 | `staged`，暂存的不同边身份数 |
 | `neighbors` | `node`, `direction`（`out` 或 `in`），可选 `labels` | 三元组数组，按相邻节点、标签升序 |
 | `paths` | `node`, `direction`, `max_hops`（1 到 6），可选 `labels`, `target` | `{nodes,edges}` 数组，按跳数及沿途 `(下一节点,标签)` 序列排序 |
-| `commit` | 无 | `{version,changed}`，`changed` 指是否发布了新版本 |
+| `commit` | 无；可选布尔 `reuse`（等价别名 `reuse_slots`/`slot_reuse`/`allow_reuse`、`mode:"reuse"`，或独立操作 `commit_reuse`） | `{version,changed}`，`changed` 指是否发布了新版本 |
 | `abort` | 无 | 空对象 |
 | `collect` | 无，可在事务内调用 | `{count,forward,reverse,floor}` |
-| `status` | 无，可在事务内调用 | `version`, `active_views`, `identities`, `intervals`, `database_bytes`, `wal_bytes`, `shm_bytes`, `write_blocked` |
+| `status` | 无，可在事务内调用 | `version`, `active_views`, `identities`, `intervals`, `retired`, `database_bytes`, `wal_bytes`, `shm_bytes`, `write_blocked` |
 
 完整身份包含标签。同一身份最后一次编辑覆盖事务视图。重复添加和重复删除都登记写意图。自环出现在邻接中，路径只包含至少一条边且不重复节点。平行标签和汇合路径各自保留。省略 `labels` 匹配所有标签，`[]` 匹配空集。`target` 只选取结束在该节点的路径。
+
+### 名额复用提交（显式选择）
+
+永久登记的边身份上限为 8192（`heads` 行数，即 `status.identities`）。普通 `commit` 不为新身份复用名额：登记满 8192 后，即使部分身份已提交删除，新身份仍收到 `LIMIT`，行为与基线完全一致。需要让新边使用“已提交删除的边”所占名额时，在提交请求中显式带上 `"reuse": true`（或发送 `{"op":"commit_reuse"}`）。复用提交在同一写事务内先做全部冲突判定与名额规划，再修改数据：每个没有当前 `heads` 行的待提交身份需要一个登记名额，优先使用空闲名额，不足时按 `(src,label,dst)` 升序把 `live=0` 的已删除头记录转入 `retired` 谱系表并腾出名额；被转移身份的最新写入版本保存在 `retired.last`，因此基准版本更早的旧写事务仍会对该身份收到 `WRITE_CONFLICT`，不会因名额复用漏判任何已登记写意图（重复删除同样计入）。可用名额不足（空闲名额加未被本批引用的已删除名额仍不够）时整批返回 `LIMIT`，版本、`heads`/`retired`、区间和计数均无任何部分修改，提交尝试同样结束该事务。`status.retired` 是已转移谱系行数；`collect` 只清理历史区间，不删除 `heads`/`retired` 谱系。旧的 v1 数据目录（`user_version=1`、无 `retired` 表）在首次启动时自动建表并升到 `user_version=2`，随后照常完成校验与 WAL 截断，无需迁移命令。
 
 `BAD_INPUT` 指非法请求，`TX_STATE` 指操作所需事务状态不匹配。验证失败保留现有暂存。`EXPIRED` 表示过期事务已释放，可重新 `begin`。`WRITE_CONFLICT` 表示写集合至少一个身份在基准之后登记过，整笔结束且无部分提交。提交尝试结束该事务，包含容量失败和超时。`LIMIT` 表示资源超限。`DEADLINE` 表示请求超时。`STORAGE` 表示在确认提交边界之前出现的存储错误。`WRITE_BLOCKED` 表示检查点或提交不确定后需要重启检查。`COMMIT_UNKNOWN` 表示提交结果无法确认，客户端收到提交前断连或未收到完整应答时也作此处理。重启后应通过新视图检查结果，客户端无自动重放，也无跨重启请求去重。非提交请求失去应答返回 `CONNECTION`。
 
@@ -80,7 +84,7 @@ UTF-8，每行一个对象。成功回复形如 `{"ok":true,"result":...}`，失
 
 ## 版本与磁盘
 
-`forward` 和 `reverse` 各保存 `[born,end)` 区间，结束版本为空表示仍存在。正向物理键先按源点，反向先按目标点。写集合检测在 SQLite 写事务内读取 `heads` 的最近写入版本，更新双索引和头记录后原子发布版本。非空成功批次分配一个版本，空提交和只读提交返回其固定版本。写集合不相交的事务可从同一基准分别成功，快照隔离允许跨边写偏斜。
+`forward` 和 `reverse` 各保存 `[born,end)` 区间，结束版本为空表示仍存在。正向物理键先按源点，反向先按目标点。写集合检测在 SQLite 写事务内读取 `heads`（以及复用转移后的 `retired` 谱系）的最近写入版本，更新双索引和头记录后原子发布版本。非空成功批次分配一个版本，空提交和只读提交返回其固定版本。写集合不相交的事务可从同一基准分别成功，快照隔离允许跨边写偏斜。`retired` 与 `heads` 同构且按身份主键互斥，只保存被复用名额转移走的已删除身份及其最后写入版本；它计入主库页数与 8192 页预算，但不增加 `status.identities`。
 
 逻辑视图固定版本，跨请求持续存在。短 SQLite 物理窗口保护一次实际数据库操作。查询内使用单个 SQLite 读事务，多读窗口可并行。写窗口及截断独占访问，等待写者会阻止新读者插队。回收与新视图登记在同一窗口协调，已开始的查询在完成之前保持固定状态。回收只删 `end <= floor` 的历史区间，保留头记录。永久身份上限 8192，逻辑区间上限 32768。回收释放索引页内空间并让 SQLite 复用空闲页，数据库文件大小可能维持原值。
 
@@ -93,7 +97,10 @@ UTF-8，每行一个对象。成功回复形如 `{"ok":true,"result":...}`，失
 ```sh
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py > /tmp/snapshot-adjacency-baseline.jsonl
+python3 -B tools/verify_reuse.py > /tmp/reuse-report.json
 ```
+
+`tools/verify_reuse.py` 是名额复用特性的离线验收回归，输入全部为固定常量、无随机项。它先跑完整 `unittest discover`，再在独立数据目录上执行一次预热和三次正式运行：每次用五条本机 TCP 连接按规定应答顺序复现 128 批冻结基线（版本 128）、固定 128 读视图与三笔 128 写事务、版本 129 三条低编号边删除、版本 130 的 `(9000,p,9001)`/`(9001,p,9002)` 复用提交（旧视图与三笔旧事务仍有效）、v130 新视图双向邻接与两跳路径、128 旧视图的 0→3 三跳正反向路径、钉住期间 `collect`（`floor=128,count=0`）、T1 的 `(8000,p,8001)` 提交取得 131、T2 整笔 `WRITE_CONFLICT` 且 `(7999,p,8000)` 不生效、T3 暂存 `(9010,p,9011)` 并复用取得 132、关闭旧视图后回收清除低三条边在 `forward`/`reverse` 的历史区间。每轮还核对“8192 条全活边、无可复用名额”以及“一批三条新身份只有一个名额”的整批 `LIMIT` 原子拒绝。工具以 10 ms 采样并在每个操作/停止边界记录三个 SQLite 文件长度，按字节高水位判定主库 ≤ 33,554,432、WAL ≤ 33,816,992、共享内存 ≤ 98,304；同时核对 `identities ≤ 8192`、`intervals ≤ 32768` 与磁盘谱系。另有两个独立目录重放版本 130：`commit_forward` 屏障在持久提交前强杀（恢复到 129 与完整旧容量状态，重发同一批取得 130），`after_commit` 屏障在持久后、答复前强杀（直接恢复完整 130，双向可读新边、删除不复活、计数一致）；两种情况都再提交独立编辑、回收并再次重启，核对版本连续与双向结果。报告 JSON 打印到 stdout 并写入 `<workdir>/report.json`，退出码非 0 即失败。在固定 2 CPU / 2048 MiB / 128 PID 的 cgroup 中实测三轮正式运行的文件高水位均约为主库 446,464、WAL 70,072、SHM 32,768 字节。`tests/test_reuse.py` 提供同一编排的单元测试与 v1 目录直开迁移测试。
 
 基线在临时源码副本编译，在仓库根实际导入运行，全部数据库和编译输出在临时目录。最后一行报告包含固定输入及其 SHA-256、完整测试日志、子进程日志、每轮耗时和 PID。一次预热和三次正式测量各使用新库和服务进程，预置 512 条边，每轮用两个独立读者和两个独立写者完成 16 波。`throughput` 为正式轮每秒确认的耐久批次数的中位数，计时含混合阶段的屏障、冲突和回收，排除预置和收尾。查询 p95 是每轮 128 个往返样本的最近秩。`peak_rss` 取三轮正式服务 PID 的 `wait4` 生命周期峰值最大值，Linux 直接用 KiB，Darwin 从字节换算。
 
