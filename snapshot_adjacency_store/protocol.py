@@ -83,8 +83,53 @@ REQUIRED = {
     'begin': {'write'}, 'add': {'edges'}, 'remove': {'edges'},
     'neighbors': {'node', 'direction'}, 'paths': {'node', 'direction', 'max_hops'},
     'commit': set(), 'abort': set(), 'collect': set(), 'status': set(),
+    'merge': {'remove', 'keep'},
 }
 OPTIONAL = {'neighbors': {'labels'}, 'paths': {'labels', 'target'}}
+
+# Canonical merge fields are remove/keep. The aliases keep the operation usable
+# by clients that name the two roles differently; every accepted name maps to
+# exactly one role and mixing names for the same role is rejected.
+MERGE_REMOVE_KEYS = ('remove', 'drop', 'duplicate', 'old', 'from', 'source', 'src',
+                     'remove_node', 'duplicate_node', 'source_node', 'from_node',
+                     'merge_from', 'loser', 'merged', 'node')
+MERGE_KEEP_KEYS = ('keep', 'retain', 'to', 'into', 'target', 'dst', 'new', 'survivor',
+                   'winner', 'merge_to', 'destination',
+                   'keep_node', 'retain_node', 'target_node', 'to_node')
+MERGE_ALL_KEYS = set(MERGE_REMOVE_KEYS) | set(MERGE_KEEP_KEYS) | {'nodes', 'pair'}
+
+
+def validate_merge(request):
+    keys = set(request)
+    extra = keys - MERGE_ALL_KEYS
+    if extra:
+        bad('invalid request fields')
+    remove_value = keep_value = None
+    for key in MERGE_REMOVE_KEYS:
+        if key in request:
+            if remove_value is not None:
+                bad('ambiguous merge source fields')
+            remove_value = request[key]
+    for key in MERGE_KEEP_KEYS:
+        if key in request:
+            if keep_value is not None:
+                bad('ambiguous merge keep fields')
+            keep_value = request[key]
+    pair_key = next((key for key in ('nodes', 'pair') if key in request), None)
+    if pair_key is not None:
+        if remove_value is not None or keep_value is not None:
+            bad('merge pair conflicts with node fields')
+        pair = request[pair_key]
+        if not isinstance(pair, list) or len(pair) != 2:
+            bad('merge nodes must be [remove,keep]')
+        remove_value, keep_value = pair
+    if remove_value is None or keep_value is None:
+        bad('merge requires remove and keep nodes')
+    remove = node(remove_value)
+    keep = node(keep_value)
+    if remove == keep:
+        bad('merge nodes must be distinct')
+    return 'merge', (remove, keep)
 
 
 def validate(data):
@@ -97,6 +142,8 @@ def validate(data):
     op = request.pop('op', None)
     if not isinstance(op, str) or op not in REQUIRED:
         bad('unknown operation')
+    if op == 'merge':
+        return validate_merge(request)
     fields = request.keys()
     if not REQUIRED[op] <= fields <= REQUIRED[op] | OPTIONAL.get(op, set()):
         bad('invalid request fields')
@@ -165,6 +212,9 @@ class Session:
             return self.store.status(deadline)
         if op == 'collect':
             return self.store.collect(deadline)
+        if op == 'merge':
+            remove, keep = args
+            return self.store.merge(remove, keep, deadline)
         if op == 'begin' and self.view is None:
             self.view = self.store.begin(args, deadline)
             return {'version': self.view.version}

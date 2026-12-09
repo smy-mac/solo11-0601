@@ -337,6 +337,95 @@ class Store:
             self.persist(db, deadline)
             return {'version': version, 'changed': True}
 
+    def _merge_plan(self, db, remove):
+        """Live committed identities touching the node that is merged away."""
+        return [(src, label, dst) for src, label, dst in db.execute(
+            'SELECT src,label,dst FROM heads WHERE live=1 AND (src=? OR dst=?) '
+            'ORDER BY src,label,dst', (remove, remove))]
+
+    @staticmethod
+    def _merge_target(edge, remove, keep):
+        src, label, dst = edge
+        return keep if src == remove else src, label, keep if dst == remove else dst
+
+    def merge(self, remove, keep, deadline):
+        """Atomically migrate every live edge touching ``remove`` onto ``keep``.
+
+        The plan is read outside the write window so a test barrier can observe
+        the checked relation set without holding locks; the apply window re-reads
+        the committed graph under ``BEGIN IMMEDIATE``, so writes confirmed while
+        the request was paused are part of the migration basis.
+        """
+        if remove == keep:
+            raise Fault('BAD_INPUT', 'merge nodes must be distinct')
+        with self.access(deadline) as db:
+            db.execute('BEGIN')
+            version = db.execute('SELECT version FROM state').fetchone()[0]
+            sources = self._merge_plan(db, remove)
+        if not sources:
+            return {'version': version, 'changed': False, 'remove': remove, 'keep': keep,
+                    'moved': 0, 'targets': 0, 'added_identities': 0, 'added_intervals': 0,
+                    'dedup': 0}
+        # Fault barrier used by the process test harness; production hook is a no-op.
+        self.hook('merge_plan')
+        with self.access(deadline, write=True) as db:
+            db.execute('BEGIN IMMEDIATE')
+            version, identities, intervals = db.execute(
+                'SELECT version,identities,intervals FROM state').fetchone()
+            sources = self._merge_plan(db, remove)
+            if not sources:
+                return {'version': version, 'changed': False, 'remove': remove, 'keep': keep,
+                        'moved': 0, 'targets': 0, 'added_identities': 0, 'added_intervals': 0,
+                        'dedup': 0}
+            targets = {}
+            for edge in sources:
+                target = self._merge_target(edge, remove, keep)
+                targets.setdefault(target, []).append(edge)
+            target_heads = {}
+            new_identities = new_intervals = 0
+            for target in targets:
+                head = db.execute('SELECT last,live FROM heads WHERE src=? AND label=? AND dst=?',
+                                  target).fetchone()
+                target_heads[target] = head
+                if head is None:
+                    new_identities += 1
+                    new_intervals += 1
+                elif not head[1]:
+                    new_intervals += 1
+            if (identities + new_identities > IDENTITIES or
+                    intervals + new_intervals > INTERVALS or version == 2**63 - 1):
+                raise Fault('LIMIT', 'merge capacity exhausted')
+            new_version = version + 1
+            for table in ORDERS:
+                for edge in sources:
+                    cursor = db.execute(
+                        f'UPDATE {table} SET end=? WHERE src=? AND label=? AND dst=? AND end IS NULL',
+                        (new_version, *edge))
+                    if cursor.rowcount != 1:
+                        raise Fault('STORAGE', 'missing live interval during merge')
+                for target, head in target_heads.items():
+                    if head is None or not head[1]:
+                        db.execute(
+                            f'INSERT INTO {table}(src,label,dst,born) VALUES(?,?,?,?)',
+                            (*target, new_version))
+                if table == 'forward':
+                    self.hook('merge_forward')
+            head_rows = [(*edge, new_version, 0) for edge in sources]
+            head_rows.extend((*target, new_version, 1) for target in targets)
+            db.executemany(
+                'INSERT INTO heads VALUES(?,?,?,?,?) ON CONFLICT(src,label,dst) DO UPDATE SET '
+                'last=excluded.last,live=excluded.live', head_rows)
+            db.execute('UPDATE state SET version=?,identities=?,intervals=?',
+                       (new_version, identities + new_identities, intervals + new_intervals))
+            self.persist(db, deadline)
+            self.hook('merge_after_commit')
+            coalesced = sum(len(group) - 1 for group in targets.values())
+            coalesced += sum(1 for head in target_heads.values() if head is not None and head[1])
+            return {'version': new_version, 'changed': True, 'remove': remove, 'keep': keep,
+                    'moved': len(sources), 'targets': len(targets),
+                    'added_identities': new_identities, 'added_intervals': new_intervals,
+                    'dedup': coalesced}
+
     def collect(self, deadline):
         with self.access(deadline, write=True) as db:
             db.execute('BEGIN IMMEDIATE')

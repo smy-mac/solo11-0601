@@ -18,18 +18,27 @@ def emit(value):
     sys.stdout.buffer.flush()
 
 
-def server(root, transport, address, phase, lifetime, hold):
-    phase, _, occurrence = phase.partition(':')
-    remaining_hits = int(occurrence or '1')
+def server(root, transport, address, phase, lifetime, hold, release='-'):
+    # phase is a comma-separated list of `name` or `name:hits` barriers.
+    armed = {}
+    for spec in str(phase).split(','):
+        name, _, occurrence = spec.partition(':')
+        if name and name != '-':
+            armed[name] = int(occurrence or '1')
+    remaining = dict(armed)
 
     def hook(current):
-        nonlocal remaining_hits
-        if current != phase:
+        if current not in remaining:
             return
-        remaining_hits -= 1
-        if remaining_hits == 0:
+        remaining[current] -= 1
+        if remaining[current] == 0:
             emit({'barrier': current, 'pid': os.getpid()})
-            if hold:
+            if release and release != '-':
+                # Controller releases one byte per armed barrier; opening the
+                # FIFO read end blocks until the controller opens the write end.
+                with open(release, 'rb') as fifo:
+                    fifo.read(1)
+            elif hold:
                 time.sleep(hold)
             else:
                 while True:
@@ -69,6 +78,8 @@ def worker(endpoint):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'serve':
-        root, transport, address, phase, lifetime, hold = sys.argv[2:]
-        raise SystemExit(server(root, transport, address, phase, float(lifetime), float(hold)))
+        root, transport, address, phase, lifetime, hold = sys.argv[2:8]
+        release = sys.argv[8] if len(sys.argv) > 8 else '-'
+        raise SystemExit(server(root, transport, address, phase, float(lifetime),
+                                float(hold), release))
     worker(json.loads(sys.argv[2]))

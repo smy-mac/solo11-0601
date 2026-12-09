@@ -32,6 +32,13 @@ CHECKS = {
     'WAL checkpoint failure and subsequent restart': ['test_checkpoint_failure_blocks_writes'],
     'SIGKILL before commit, after commit and during reclamation': ['test_sigkill_recovery'],
     'physical and logical corruption refused': ['test_corruption_refused_and_preserved'],
+    'merge semantics, paused-basis inclusion and atomic capacity': [
+        ('tests.test_merge.MergeIntegration', 'test_merge_semantics_dedup_pins_and_restart'),
+        ('tests.test_merge.MergeIntegration', 'test_merge_barrier_basis_includes_paused_writes_and_conflicts_stale_tx'),
+        ('tests.test_merge.MergeIntegration', 'test_merge_capacity_rejections_are_atomic')],
+    'merge full drill and both SIGKILL recovery points': [
+        ('tests.test_merge.MergeIntegration', 'test_full_drill_scenario_once'),
+        ('tests.test_merge.MergeIntegration', 'test_sigkill_replay_at_both_merge_points')],
 }
 
 
@@ -80,8 +87,14 @@ def run_tests(report):
                               stderr=result.stderr.decode('utf-8', 'backslashreplace'))
     stderr = report['test_run']['stderr']
     for check in report['checks'][:-1]:
-        check['passed'] = all(f'{method} (tests.test_store.Integration.{method}) ... ok' in stderr
-                              for method in CHECKS[check['name']])
+        tokens = []
+        for item in CHECKS[check['name']]:
+            if isinstance(item, tuple):
+                cls, method = item
+            else:
+                cls, method = 'tests.test_store.Integration', item
+            tokens.append(f'{method} ({cls}.{method}) ... ok')
+        check['passed'] = all(token in stderr for token in tokens)
     if result.returncode or not all(check['passed'] for check in report['checks'][:-1]):
         raise RuntimeError('unittest suite failed; see embedded test stdout and stderr')
 

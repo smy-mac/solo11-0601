@@ -116,19 +116,22 @@ class Child:
 
 
 class Service:
-    def __init__(self, root, *, transport=None, phase=None, lifetime=90, hold=0, log=None):
+    def __init__(self, root, *, transport=None, phase=None, lifetime=90, hold=0, log=None,
+                 release_fifo=None):
         self.transport = transport or choose_transport()
         self.control = None
+        self.release_fifo = release_fifo
         inherited = None
         if self.transport == 'socketpair':
             self.control, inherited = socket.socketpair()
             self.control.settimeout(5)
         self.log = log
-        if self.transport == 'tcp' and phase is None and lifetime == 90 and not hold:
+        if self.transport == 'tcp' and phase is None and lifetime == 90 and not hold and not release_fifo:
             command = COMMAND + ['-m', 'snapshot_adjacency_store', 'serve', '--root', str(root), '--port', '0']
         else:
             command = COMMAND + ['-m', 'tests.fixture_process', 'serve', str(root), self.transport,
-                                 str(inherited.fileno()) if inherited else '-', phase or '-', str(lifetime), str(hold)]
+                                 str(inherited.fileno()) if inherited else '-', phase or '-', str(lifetime),
+                                 str(hold), str(release_fifo) if release_fifo else '-']
         try:
             self.child = Child(command, direct=True, pass_fds=(inherited.fileno(),) if inherited else ())
         finally:
