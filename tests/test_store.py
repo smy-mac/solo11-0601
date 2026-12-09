@@ -1,8 +1,11 @@
 import concurrent.futures
 import hashlib
+import json
 from pathlib import Path
 import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -10,7 +13,7 @@ import unittest
 from snapshot_adjacency_store.protocol import FRAME
 from snapshot_adjacency_store.store import MAIN_BYTES, SHM_BYTES, WAL_BYTES
 from tests.processes import Service, await_value, choose_transport, ok
-from tests.workload import batch, expected, make_plan, run_round
+from tests.workload import batch, expected, make_plan, run_reconcile_round, run_round
 
 
 class Integration(unittest.TestCase):
@@ -207,6 +210,163 @@ class Integration(unittest.TestCase):
         finally:
             for entry in log:
                 print(entry)
+
+    def test_reconciliation_diff_semantics(self):
+        with Service(self.root) as service, service.client() as writer, service.client() as recon:
+            self.error(recon, 'TX_STATE', 'reconcile_register', node=0, direction='out', max_hops=1)
+            self.error(recon, 'TX_STATE', 'reconcile_diff')
+            self.error(recon, 'TX_STATE', 'reconcile_end')
+            ok(recon, 'reconcile_begin')
+            self.error(recon, 'TX_STATE', 'reconcile_begin')
+            self.error(recon, 'BAD_INPUT', 'reconcile_register', node=0, direction='sideways', max_hops=1)
+            self.error(recon, 'BAD_INPUT', 'reconcile_register', node=0, direction='out', max_hops=9)
+            self.assertEqual(batch(writer, ('add', [[9000, 'p', 9001], [9001, 'q', 9002]])), 1)
+            first = ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)
+            self.assertEqual(first, {'point': 1, 'version': 1})
+            self.error(recon, 'TX_STATE', 'reconcile_diff')
+            self.assertEqual(batch(writer, ('remove', [[9001, 'q', 9002]])), 2)
+            second = ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)
+            self.assertEqual(second, {'point': 2, 'version': 2})
+            # A third registration is refused but existing points stay usable.
+            self.error(recon, 'LIMIT', 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)
+            diff = ok(recon, 'reconcile_diff')
+            self.assertEqual(diff['versions'], [1, 2])
+            self.assertEqual(diff['added'], [])
+            self.assertEqual([path['edges'] for path in diff['removed']],
+                             [[[9000, 'p', 9001], [9001, 'q', 9002]]])
+            ok(recon, 'reconcile_end')
+            self.error(recon, 'TX_STATE', 'reconcile_diff')
+            self.error(recon, 'TX_STATE', 'reconcile_end')
+            # Re-insert the edge: v1 vs v3 must yield two empty lists.
+            self.assertEqual(batch(writer, ('add', [[9001, 'q', 9002]])), 3)
+            ok(recon, 'reconcile_begin')
+            self.assertEqual(ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)['version'], 3)
+            self.assertEqual(ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)['version'], 3)
+            self.assertEqual(ok(recon, 'reconcile_diff'),
+                             {'versions': [3, 3], 'added': [], 'removed': []})
+            # Parameter changes after the first registration are refused and the pin survives.
+            self.error(recon, 'LIMIT', 'reconcile_register', node=9001, direction='out', max_hops=2)
+            ok(recon, 'reconcile_end')
+            ok(recon, 'reconcile_begin')
+            ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)
+            self.error(recon, 'BAD_INPUT', 'reconcile_register', node=9000, direction='out', max_hops=1, target=9002)
+            self.assertEqual(ok(recon, 'reconcile_register', node=9000, direction='out', max_hops=2, target=9002)['point'], 2)
+            ok(recon, 'reconcile_end')
+
+    def test_reconciliation_reverse_query_and_parallel_labels(self):
+        edges = {(0, 'p', 1), (1, 'a', 2), (1, 'b', 2)}
+        with Service(self.root) as service, service.client() as writer, service.client() as recon:
+            self.assertEqual(batch(writer, ('add', sorted(edges))), 1)
+            ok(recon, 'reconcile_begin')
+            ok(recon, 'reconcile_register', node=2, direction='in', max_hops=2)
+            self.assertEqual(batch(writer, ('add', [[1, 'c', 2]])), 2)
+            ok(recon, 'reconcile_register', node=2, direction='in', max_hops=2)
+            diff = ok(recon, 'reconcile_diff')
+            self.assertEqual(diff['versions'], [1, 2])
+            self.assertEqual(diff['removed'], [])
+            # The new parallel-label path is distinct; edge tuples keep their original direction
+            # and are listed along the reverse traversal, exactly like the paths operation.
+            self.assertEqual([path['edges'] for path in diff['added']],
+                             [[[1, 'c', 2]],
+                              [[1, 'c', 2], [0, 'p', 1]]])
+            ok(recon, 'reconcile_end')
+            # A second connection must be able to start a fresh reconciliation.
+            with service.client() as other:
+                ok(other, 'reconcile_begin')
+                self.assertEqual(ok(other, 'reconcile_register', node=0, direction='out', max_hops=2)['version'], 2)
+                ok(other, 'reconcile_end')
+
+    def test_reconciliation_pins_history_and_releases_on_disconnect(self):
+        edges = [[0, 'a', 1]]
+        with Service(self.root) as service, service.client() as writer, service.client() as recon:
+            self.assertEqual(batch(writer, ('add', edges)), 1)
+            ok(recon, 'reconcile_begin')
+            self.assertEqual(ok(recon, 'reconcile_register', node=0, direction='out', max_hops=1)['version'], 1)
+            self.assertEqual(batch(writer, ('remove', edges)), 2)
+            self.assertEqual(batch(writer, ('add', edges)), 3)
+            blocked = ok(writer, 'collect')
+            self.assertEqual(blocked, dict(count=0, floor=1, forward=0, reverse=0))
+            recon.close()
+            await_value(writer, 'active_views', 0)
+            freed = ok(writer, 'collect')
+            self.assertEqual(freed['floor'], 3)
+            self.assertEqual((freed['count'], freed['forward'], freed['reverse']), (1, 1, 1))
+
+    def test_reconciliation_expiry_and_sigkill_invalidation(self):
+        with Service(self.root, lifetime=0.3) as service, service.client() as recon:
+            ok(recon, 'reconcile_begin')
+            self.assertEqual(ok(recon, 'reconcile_register', node=0, direction='out', max_hops=1)['version'], 0)
+            time.sleep(0.45)
+            self.error(recon, 'EXPIRED', 'reconcile_diff')
+            ok(recon, 'reconcile_begin')
+            self.assertEqual(ok(recon, 'reconcile_register', node=0, direction='out', max_hops=1)['point'], 1)
+            ok(recon, 'reconcile_end')
+
+    def test_reconciliation_acceptance_round(self):
+        log = []
+        try:
+            result = run_reconcile_round(self.root, make_plan(), choose_transport(), log)
+        finally:
+            for entry in log:
+                print(entry)
+        self.assertEqual(result['interval_peak'], 608)
+        self.assertEqual(result['counts'], dict(batches=32, conflicts=16, queries=128, collections=35,
+                                                 reclaimed=32, registers=2, diffs=1, reconcile_ends=1))
+        # Full replies stay ordered: every recorded entry is one complete request/response pair.
+        self.assertEqual([name for name, _ in result['sequence']].count('register'), 2)
+        self.assertEqual([name for name, _ in result['sequence']].count('diff'), 1)
+
+    def test_reconciliation_sigkill_restart(self):
+        edges = [[0, 'a', 1], [1, 'b', 2]]
+        with Service(self.root) as service, service.client() as writer, service.client() as recon:
+            self.assertEqual(batch(writer, ('add', edges)), 1)
+            ok(recon, 'reconcile_begin')
+            self.assertEqual(ok(recon, 'reconcile_register', node=0, direction='out', max_hops=2)['version'], 1)
+            self.assertEqual(batch(writer, ('add', [[2, 'c', 3]])), 2)
+            self.assertEqual(ok(recon, 'reconcile_register', node=0, direction='out', max_hops=2)['version'], 2)
+            # Reconciliation is confirmed at v2; kill before ending it.
+            self.assertEqual(service.child.exit(signal.SIGKILL), -signal.SIGKILL)
+        with Service(self.root) as service, service.client() as client:
+            self.assertEqual(ok(client, 'status')['version'], 2)
+            # Old reconciliation state is purely in-memory and cannot survive the restart.
+            self.error(client, 'TX_STATE', 'reconcile_diff')
+            ok(client, 'reconcile_begin')
+            first = ok(client, 'reconcile_register', node=0, direction='out', max_hops=2)
+            self.assertEqual(first['version'], 2)
+            self.assertEqual(ok(client, 'reconcile_register', node=0, direction='out', max_hops=2)['point'], 2)
+            self.assertEqual(ok(client, 'reconcile_diff')['versions'], [2, 2])
+            # Both directions remain readable on the preserved committed graph.
+            ok(client, 'begin', write=False)
+            self.assertEqual(len(ok(client, 'paths', node=0, direction='out', max_hops=2)), 2)
+            reverse = ok(client, 'paths', node=3, direction='in', max_hops=3)
+            self.assertEqual([path['nodes'] for path in reverse], [[3, 2], [3, 2, 1], [3, 2, 1, 0]])
+            self.assertEqual([tuple(edge) for edge in reverse[-1]['edges']],
+                             [(2, 'c', 3), (1, 'b', 2), (0, 'a', 1)])
+            ok(client, 'abort')
+            ok(client, 'reconcile_end')
+            for _ in range(2):
+                ok(client, 'collect')
+            self.assertEqual(ok(client, 'collect')['count'], 0)
+            self.assertEqual(batch(client, ('add', [[3, 'd', 4]])), 3)
+        with Service(self.root) as service, service.client() as client:
+            self.assertEqual(ok(client, 'status')['version'], 3)
+            ok(client, 'begin', write=False)
+            self.assertEqual(ok(client, 'neighbors', node=3, direction='out'), [[3, 'd', 4]])
+            ok(client, 'abort')
+
+    def test_reconciliation_crash_replay_script(self):
+        # The standalone replay uses its own independent temporary directory.
+        import subprocess
+        from tests import replay_reconcile
+        result = subprocess.run([sys.executable, '-B', '-m', 'tests.replay_reconcile'],
+                                cwd=Path(replay_reconcile.__file__).resolve().parents[1],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        stages = [json.loads(line) for line in result.stdout.decode().splitlines()]
+        self.assertEqual([stage['stage'] for stage in stages], ['sigkill', 'restarted', 'verified'])
+        self.assertEqual(stages[0]['interval_peak'], 608)
+        self.assertEqual((stages[1]['reclaimed'], stages[1]['intervals']), (32, 576))
+        self.assertEqual(stages[2]['versions'], [40, 41, 42])
 
     def test_sigkill_recovery(self):
         old = {(0, 'a', 1), (1, 'M', 2), (2, 'b', 3)}

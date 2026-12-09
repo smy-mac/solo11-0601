@@ -92,6 +92,15 @@ class View:
     busy: bool = False
 
 
+@dataclass(eq=False)
+class Reconciliation:
+    """Connection-scoped record of up to two committed paths-query time points."""
+    expires: float
+    args: tuple = None
+    points: list = field(default_factory=list)
+    busy: bool = False
+
+
 class Store:
     def __init__(self, root, *, hook=None, lifetime=90):
         self.root = Path(root)
@@ -101,6 +110,7 @@ class Store:
         self.windows = Windows()
         self.guard = threading.Lock()
         self.views = set()
+        self.reconciliations = set()
         self.lifetime = lifetime
         self.hook = hook or (lambda phase: None)
         self.blocked = None
@@ -280,12 +290,33 @@ class Store:
             self.views.discard(view)
             view.edits.clear()
 
+    def open_reconciliation(self):
+        record = Reconciliation(time.monotonic() + self.lifetime)
+        with self.guard:
+            self.reconciliations.add(record)
+        return record
+
+    def close_reconciliation(self, record):
+        with self.guard:
+            self.reconciliations.discard(record)
+            record.points.clear()
+
     def prune(self, now):
         # Called with guard held. Busy requests keep their pin through completion.
         for view in tuple(self.views):
             if not view.busy and view.expires <= now:
                 self.views.remove(view)
                 view.edits.clear()
+        for record in tuple(self.reconciliations):
+            if not record.busy and record.expires <= now:
+                self.reconciliations.remove(record)
+                record.points.clear()
+
+    def pin_floor(self, now):
+        # Called with guard held. Reconciliation time points pin history like views.
+        floor_values = [view.version for view in self.views]
+        floor_values.extend(point for record in self.reconciliations for point in record.points)
+        return min(floor_values, default=None)
 
     @contextlib.contextmanager
     def use(self, view):
@@ -301,6 +332,22 @@ class Store:
         finally:
             with self.guard:
                 view.busy = False
+                self.prune(time.monotonic())
+
+    @contextlib.contextmanager
+    def use_reconciliation(self, record):
+        if record is None:
+            raise Fault('TX_STATE', 'reconciliation required')
+        with self.guard:
+            self.prune(time.monotonic())
+            if record not in self.reconciliations:
+                raise Fault('EXPIRED', 'reconciliation expired')
+            record.busy = True
+        try:
+            yield
+        finally:
+            with self.guard:
+                record.busy = False
                 self.prune(time.monotonic())
 
     def commit(self, view, deadline):
@@ -343,7 +390,9 @@ class Store:
             version = db.execute('SELECT version FROM state').fetchone()[0]
             with self.guard:
                 self.prune(time.monotonic())
-                floor = min((view.version for view in self.views), default=version)
+                floor = self.pin_floor(time.monotonic())
+                if floor is None:
+                    floor = version
             rows = db.execute('SELECT src,label,dst,born,end FROM forward INDEXED BY ended WHERE end<=? ORDER BY end,src,dst,label,born LIMIT 128', (floor,)).fetchall()
             counts = {}
             for table in ORDERS:
@@ -370,42 +419,62 @@ class Store:
     def query(self, view, args, deadline):
         start, direction, labels, hops, target = args
         outgoing = direction == 'out'
-        table, field, adjacent = ('forward', 'src', 2) if outgoing else ('reverse', 'dst', 0)
         origin = 0 if outgoing else 2
         overlay = {}
         for edge, desired in view.edits.items():
             overlay.setdefault(edge[origin], {})[edge] = desired
+        if hops is None:
+            return self._neighbors(view, args, overlay, deadline)
+        return self._paths(view.version, args, overlay, deadline)
+
+    def _neighbors(self, view, args, overlay, deadline):
+        start, direction, labels, hops, target = args
         budget = 8192
         with self.access(deadline) as db:
             db.execute('BEGIN')
+            edges = self._neighbor_rows(db, view, args, overlay, start, deadline, budget)[0]
+            if len(edges) > 256:
+                raise Fault('LIMIT', 'neighbor result budget exceeded')
+            return edges
 
-            def neighbors(node):
-                nonlocal budget
-                remaining(deadline)
-                edits = overlay.get(node, {})
-                visible = {edge for edge, desired in edits.items() if desired and (labels is None or edge[1] in labels)}
-                for src, label, dst, born, end in db.execute(f'SELECT src,label,dst,born,end FROM {table} WHERE {field}=?', (node,)):
-                    budget -= 1
-                    if budget < 0:
-                        raise Fault('LIMIT', 'index candidate budget exceeded')
-                    edge = src, label, dst
-                    if (born <= view.version and (end is None or view.version < end) and
-                            edge not in edits and (labels is None or label in labels)):
-                        visible.add(edge)
-                return sorted(visible, key=lambda edge: (edge[adjacent], edge[1]))
+    def _neighbor_rows(self, db, view, args, overlay, node, deadline, budget):
+        start, direction, labels, hops, target = args
+        outgoing = direction == 'out'
+        table, field, adjacent = ('forward', 'src', 2) if outgoing else ('reverse', 'dst', 0)
+        remaining(deadline)
+        edits = overlay.get(node, {})
+        visible = {edge for edge, desired in edits.items() if desired and (labels is None or edge[1] in labels)}
+        for src, label, dst, born, end in db.execute(f'SELECT src,label,dst,born,end FROM {table} WHERE {field}=?', (node,)):
+            budget -= 1
+            if budget < 0:
+                raise Fault('LIMIT', 'index candidate budget exceeded')
+            edge = src, label, dst
+            if (born <= view.version and (end is None or view.version < end) and
+                    edge not in edits and (labels is None or label in labels)):
+                visible.add(edge)
+        return sorted(visible, key=lambda edge: (edge[adjacent], edge[1])), budget
 
-            if hops is None:
-                edges = neighbors(start)
-                if len(edges) > 256:
-                    raise Fault('LIMIT', 'neighbor result budget exceeded')
-                return edges
+    def _paths(self, version, args, overlay, deadline, db=None):
+        """Paths over committed (or overlay-adjusted) state pinned to one version."""
+        start, direction, labels, hops, target = args
+        pinned = View(version, False, 0.0)
+        budget = 8192
+        own_window = db is None
+        if own_window:
+            context = self.access(deadline)
+        else:
+            context = contextlib.nullcontext(db)
+        with context as connection:
+            if own_window:
+                connection.execute('BEGIN')
             queue = deque([((start,), ())])
             result = []
             generated = 0
             while queue:
                 nodes, edges = queue.popleft()
-                for edge in neighbors(nodes[-1]):
-                    next_node = edge[adjacent]
+                neighbors, budget = self._neighbor_rows(connection, pinned, args, overlay, nodes[-1], deadline, budget)
+                for edge in neighbors:
+                    next_node = edge[2 if direction == 'out' else 0]
                     if next_node in nodes:
                         continue
                     generated += 1
@@ -420,3 +489,45 @@ class Store:
                     if len(path_edges) < hops and next_node != target:
                         queue.append((path_nodes, path_edges))
             return result
+
+    @staticmethod
+    def _path_key(path):
+        return tuple(path['nodes']), tuple(tuple(edge) for edge in path['edges'])
+
+    def reconcile_register(self, record, args, deadline):
+        with self.use_reconciliation(record):
+            if len(record.points) >= 2:
+                raise Fault('LIMIT', 'reconciliation holds at most two time points')
+            if record.args is not None and record.args != args:
+                raise Fault('BAD_INPUT', 'reconciliation query parameters must match the first registration')
+            # Pin the committed version and validate every paths budget against
+            # that same snapshot inside one physical read window.
+            with self.access(deadline) as db:
+                db.execute('BEGIN')
+                version = db.execute('SELECT version FROM state').fetchone()[0]
+                self._paths(version, args, {}, deadline, db=db)
+            if record.args is None:
+                record.args = args
+            record.points.append(version)
+            record.expires = time.monotonic() + self.lifetime
+            return {'point': len(record.points), 'version': version}
+
+    def reconcile_diff(self, record, deadline):
+        with self.use_reconciliation(record):
+            if len(record.points) < 2:
+                raise Fault('TX_STATE', 'two time points are required before reading the diff')
+            first_version, second_version = record.points
+            args = record.args
+            earlier = self._paths(first_version, args, {}, deadline)
+            later = self._paths(second_version, args, {}, deadline)
+            old = {self._path_key(path) for path in earlier}
+            new = {self._path_key(path) for path in later}
+            # Lists keep the paths ordering; identity comparison uses the full path key.
+            added = [path for path in later if self._path_key(path) not in old]
+            removed = [path for path in earlier if self._path_key(path) not in new]
+            return {'versions': [first_version, second_version],
+                    'added': added, 'removed': removed}
+
+    def reconcile_end(self, record):
+        with self.use_reconciliation(record):
+            self.close_reconciliation(record)

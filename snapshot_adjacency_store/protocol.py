@@ -82,9 +82,13 @@ def label(value):
 REQUIRED = {
     'begin': {'write'}, 'add': {'edges'}, 'remove': {'edges'},
     'neighbors': {'node', 'direction'}, 'paths': {'node', 'direction', 'max_hops'},
+    'reconcile_register': {'node', 'direction', 'max_hops'},
+    'reconcile_diff': set(), 'reconcile_end': set(),
+    'reconcile_begin': set(),
     'commit': set(), 'abort': set(), 'collect': set(), 'status': set(),
 }
-OPTIONAL = {'neighbors': {'labels'}, 'paths': {'labels', 'target'}}
+OPTIONAL = {'neighbors': {'labels'}, 'paths': {'labels', 'target'},
+            'reconcile_register': {'labels', 'target'}}
 
 
 def validate(data):
@@ -116,7 +120,7 @@ def validate(data):
         if len(batch) > 64:
             raise Fault('LIMIT', 'edit identity budget exceeded')
         return op, sorted(batch)
-    if op in ('neighbors', 'paths'):
+    if op in ('neighbors', 'paths', 'reconcile_register'):
         start = node(request['node'])
         direction = request['direction']
         if direction not in ('out', 'in'):
@@ -127,10 +131,11 @@ def validate(data):
                 bad('labels must be an array')
             labels = {label(value) for value in request['labels']}
         hops = request.get('max_hops')
-        if op == 'paths' and (type(hops) is not int or not 1 <= hops <= 6):
+        if op in ('paths', 'reconcile_register') and (type(hops) is not int or not 1 <= hops <= 6):
             bad('max_hops must be between 1 and 6')
         target = node(request['target']) if 'target' in request else None
-        return op, (start, direction, labels, hops, target)
+        if op in ('neighbors', 'paths', 'reconcile_register'):
+            return op, (start, direction, labels, hops, target)
     return op, None
 
 
@@ -142,8 +147,15 @@ class Session:
     def __init__(self, store):
         self.store = store
         self.view = None
+        self.reconciliation = None
 
     def close(self):
+        self.close_view()
+        if self.reconciliation is not None:
+            self.store.close_reconciliation(self.reconciliation)
+            self.reconciliation = None
+
+    def close_view(self):
         if self.view is not None:
             self.store.release(self.view)
             self.view = None
@@ -159,12 +171,44 @@ class Session:
             return frame
         except Fault as exc:
             return encode(error(exc.code, str(exc)))
+        except Exception as exc:  # Defensive: never drop a frame without a structured reply.
+            return encode(error('STORAGE', f'internal failure: {exc!r}'))
 
     def dispatch(self, op, args, deadline):
         if op == 'status':
             return self.store.status(deadline)
         if op == 'collect':
             return self.store.collect(deadline)
+        if op == 'reconcile_begin':
+            if self.reconciliation is not None:
+                raise Fault('TX_STATE', 'reconciliation already active')
+            self.reconciliation = self.store.open_reconciliation()
+            return {}
+        if op == 'reconcile_register':
+            if self.reconciliation is None:
+                raise Fault('TX_STATE', 'reconciliation not started on this connection')
+            try:
+                return self.store.reconcile_register(self.reconciliation, args, deadline)
+            except Fault as exc:
+                if exc.code == 'EXPIRED':
+                    self.reconciliation = None
+                raise
+        if op in ('reconcile_diff', 'reconcile_end'):
+            if self.reconciliation is None:
+                raise Fault('TX_STATE', 'reconciliation not started on this connection')
+            try:
+                if op == 'reconcile_end':
+                    self.store.reconcile_end(self.reconciliation)
+                    return {}
+                try:
+                    return self.store.reconcile_diff(self.reconciliation, deadline)
+                except Fault as exc:
+                    if exc.code == 'EXPIRED':
+                        self.reconciliation = None
+                    raise
+            finally:
+                if op == 'reconcile_end':
+                    self.reconciliation = None
         if op == 'begin' and self.view is None:
             self.view = self.store.begin(args, deadline)
             return {'version': self.view.version}
@@ -182,16 +226,16 @@ class Session:
                 if op in ('neighbors', 'paths'):
                     return self.store.query(self.view, args, deadline)
                 if op == 'abort':
-                    self.close()
+                    self.close_view()
                     return {}
                 if op == 'commit':
                     try:
                         return self.store.commit(self.view, deadline)
                     finally:
-                        self.close()
+                        self.close_view()
         except Fault as exc:
             if exc.code == 'EXPIRED':
-                self.close()
+                self.close_view()
             raise
 
 

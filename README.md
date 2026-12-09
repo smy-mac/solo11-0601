@@ -65,12 +65,26 @@ UTF-8，每行一个对象。成功回复形如 `{"ok":true,"result":...}`，失
 | `add` / `remove` | `edges` 三元组数组 | `staged`，暂存的不同边身份数 |
 | `neighbors` | `node`, `direction`（`out` 或 `in`），可选 `labels` | 三元组数组，按相邻节点、标签升序 |
 | `paths` | `node`, `direction`, `max_hops`（1 到 6），可选 `labels`, `target` | `{nodes,edges}` 数组，按跳数及沿途 `(下一节点,标签)` 序列排序 |
+| `reconcile_begin` | 无 | 空对象，在当前连接开启一次核对 |
+| `reconcile_register` | 与 `paths` 相同的字段 | `{point,version}`，登记一个已提交时点 |
+| `reconcile_diff` | 无 | `{versions,added,removed}`，两个时点的完整路径差异 |
+| `reconcile_end` | 无 | 空对象，结束核对并释放其历史留存 |
 | `commit` | 无 | `{version,changed}`，`changed` 指是否发布了新版本 |
 | `abort` | 无 | 空对象 |
 | `collect` | 无，可在事务内调用 | `{count,forward,reverse,floor}` |
 | `status` | 无，可在事务内调用 | `version`, `active_views`, `identities`, `intervals`, `database_bytes`, `wal_bytes`, `shm_bytes`, `write_blocked` |
 
 完整身份包含标签。同一身份最后一次编辑覆盖事务视图。重复添加和重复删除都登记写意图。自环出现在邻接中，路径只包含至少一条边且不重复节点。平行标签和汇合路径各自保留。省略 `labels` 匹配所有标签，`[]` 匹配空集。`target` 只选取结束在该节点的路径。
+
+## 关系调整核对
+
+核对连接用 `reconcile_begin` 开启一次独立于事务的核对，随后用与 `paths` 完全相同的参数调用至多两次 `reconcile_register`。每次登记在请求期间读取当前已提交版本并固定为一个时点，返回 `{point,version}`；登记、取差异和结束核对都不推进图版本，核对只读取已提交的边，暂存中的编辑不可见。同一连接最多留存两个时点：第三次登记返回 `LIMIT`，已有时点仍可使用。两次登记的查询参数（节点、方向、标签筛选、目标节点、跳数）必须一致，否则返回 `BAD_INPUT` 且不消耗时点。参数非法同样返回 `BAD_INPUT` 且不留存时点。
+
+`reconcile_diff` 要求两个时点都已登记，否则返回 `TX_STATE`。响应为 `{versions,added,removed}`：`versions` 是两个时点的版本号，`added` 是第二个时点相对第一个时点新增的完整路径，`removed` 是消失的完整路径。差异以完整路径（节点序列加边序列）为单位，平行标签形成的不同路径分别保留；两份清单各自沿用 `paths` 的顺序、方向、标签筛选、目标节点和跳数语义，反向查询的边三元组仍保持原始方向。每个时点在登记和取差异时都适用 `paths` 的 8192 候选区间、4096 路径状态和 128 条结果预算，整条差异响应仍受单响应 1 MiB 上限约束，超过任一预算时整个结果作废，不返回部分清单。
+
+核对连接与事务连接共用同一物理连接，`begin`/`commit`/`abort` 的事务生命周期不影响已开启的核对。时点版本与只读视图一样参与历史回收下界：时点留存期间 `collect` 不会删除其所需区间。核对沿用视图寿命，自最近一次登记起最长 90 秒，过期后返回 `EXPIRED` 并自动释放。`reconcile_end`、连接断开或进程退出都会立即结束核对并释放留存，旧核对不可再用，也不再妨碍回收；随后可以开启新的核对。核对状态只存在于内存，服务重启后旧核对一律失效，已确认的图版本不受影响。
+
+例如先提交 `[9000,"p",9001]` 和 `[9001,"q",9002]`，登记第一个时点后删除第二条边，再登记第二个时点，差异应包含一条消失路径；把边重新加回后另开核对、在重插前后各登记一次，应得到两份空清单。
 
 `BAD_INPUT` 指非法请求，`TX_STATE` 指操作所需事务状态不匹配。验证失败保留现有暂存。`EXPIRED` 表示过期事务已释放，可重新 `begin`。`WRITE_CONFLICT` 表示写集合至少一个身份在基准之后登记过，整笔结束且无部分提交。提交尝试结束该事务，包含容量失败和超时。`LIMIT` 表示资源超限。`DEADLINE` 表示请求超时。`STORAGE` 表示在确认提交边界之前出现的存储错误。`WRITE_BLOCKED` 表示检查点或提交不确定后需要重启检查。`COMMIT_UNKNOWN` 表示提交结果无法确认，客户端收到提交前断连或未收到完整应答时也作此处理。重启后应通过新视图检查结果，客户端无自动重放，也无跨重启请求去重。非提交请求失去应答返回 `CONNECTION`。
 
@@ -93,7 +107,11 @@ UTF-8，每行一个对象。成功回复形如 `{"ok":true,"result":...}`，失
 ```sh
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py > /tmp/snapshot-adjacency-baseline.jsonl
+python3 -B tools/verify_reconcile.py > /tmp/snapshot-adjacency-reconcile.jsonl
+python3 -B -m tests.replay_reconcile
 ```
+
+核对验收在独立临时目录运行：`tools/verify_reconcile.py` 先跑核对相关回归，再以种子 58163 的混合负载执行一次预热和三次正式测量，每轮使用新目录和新服务进程，记录操作计数、完整答复先后、逻辑区间高水位（须不超过 608）及差异正确性；`tests/replay_reconcile` 重放同一在线核对，在第二个时点确认后、核对结束前 SIGKILL 服务，重启后验证版本 40 的图完整、旧核对失效、剩余回收恰好 32 条每侧、独立编辑在再次重启后可读回且版本连续。
 
 基线在临时源码副本编译，在仓库根实际导入运行，全部数据库和编译输出在临时目录。最后一行报告包含固定输入及其 SHA-256、完整测试日志、子进程日志、每轮耗时和 PID。一次预热和三次正式测量各使用新库和服务进程，预置 512 条边，每轮用两个独立读者和两个独立写者完成 16 波。`throughput` 为正式轮每秒确认的耐久批次数的中位数，计时含混合阶段的屏障、冲突和回收，排除预置和收尾。查询 p95 是每轮 128 个往返样本的最近秩。`peak_rss` 取三轮正式服务 PID 的 `wait4` 生命周期峰值最大值，Linux 直接用 KiB，Darwin 从字节换算。
 
